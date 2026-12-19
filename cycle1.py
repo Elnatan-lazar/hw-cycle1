@@ -2,8 +2,6 @@
 # subprocess.check_call([sys.executable, "-m", "pip", "install", "networkx>=3.4"], stdout=subprocess.DEVNULL)
 
 import networkx as nx, numpy as np
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import bellman_ford, NegativeCycleError
 
 def WeightedDiGraph(*edges: list[tuple[int,int,float]])->nx.DiGraph:
     """
@@ -64,21 +62,51 @@ def has_cycle1(graph: nx.DiGraph)->bool:
         return True                      # self-loop with weight < 1
     src, dst, w = src[~loops], dst[~loops], w[~loops]
 
-    # Bellman-Ford (scipy, implemented in C) from a virtual source n that has
-    # an edge to every vertex, so every cycle is reachable.
     # EPS is added to every log-weight to absorb floating-point rounding: a
     # cycle whose product is exactly 1 (e.g. 3 * (1/3)) must not be reported.
     EPS = 1e-12
     logw = np.log(w) + EPS
-    all_src = np.concatenate([src, np.full(n, n)])
-    all_dst = np.concatenate([dst, np.arange(n)])
-    all_w = np.concatenate([logw, np.ones(n)])
-    matrix = csr_matrix((all_w, (all_src, all_dst)), shape=(n + 1, n + 1))
-    try:
-        bellman_ford(matrix, directed=True, indices=n)
-    except NegativeCycleError:
-        return True
-    return False
+
+    # An edge so heavy that even all the negative edges together cannot
+    # compensate for it (logw >= -(sum of negative logw)) can never lie on a
+    # negative cycle, so it can be dropped. In product terms: weight times the
+    # product of all weights < 1 is still >= 1.
+    keep = logw < -logw[logw < 0].sum()
+    return _has_negative_cycle(n, src[keep], dst[keep], logw[keep])
+
+
+def _has_negative_cycle(n: int, src: np.ndarray, dst: np.ndarray, w: np.ndarray) -> bool:
+    """
+    Bellman-Ford negative-cycle detection, vectorized with numpy, with early stop.
+
+    Starts from a virtual source that has a 0-weight edge to every vertex,
+    so all distances start at 0 and every cycle is reachable.
+    Each round relaxes all edges at once: for every vertex, take the minimum of
+    dist[u] + w over all its incoming edges (u, v).
+    - If a round improves nothing, the distances are final: no negative cycle.
+    - Shortest paths have at most n-1 edges, so if distances still improve
+      after n rounds, there is a negative cycle.
+
+    >>> _has_negative_cycle(2, np.array([0, 1]), np.array([1, 0]), np.array([-1.0, 0.5]))
+    True
+    >>> _has_negative_cycle(2, np.array([0, 1]), np.array([1, 0]), np.array([-1.0, 1.5]))
+    False
+    """
+    if w.size == 0:
+        return False
+    # Group the edges by their target vertex, so reduceat can take the
+    # minimum over all incoming edges of each vertex in one call.
+    order = np.argsort(dst, kind="stable")
+    src, dst, w = src[order], dst[order], w[order]
+    targets, starts = np.unique(dst, return_index=True)
+    dist = np.zeros(n)
+    for _ in range(n):
+        best = np.minimum.reduceat(dist[src] + w, starts)
+        improved = best < dist[targets]
+        if not improved.any():
+            return False
+        dist[targets[improved]] = best[improved]
+    return True
 
 if __name__ == '__main__':
     # edges = eval(input())
